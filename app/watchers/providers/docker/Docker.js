@@ -70,7 +70,13 @@ function getTagCandidates(container, tags, logContainer, imageDigestMap = new Ma
         logContainer.debug(`[TagFilter] After exclude regex: ${filteredTags.length} tags (was ${beforeCount})`);
     }
 
-    const matchingDigest = imageDigestMap?.get(container.image.digest?.value);
+    // Aliases only exist while a mutable tag still points at the running image:
+    // a semver tag must keep seeing newer tags, and a moved tag is stale.
+    let matchingDigest = imageDigestMap?.get(container.image.digest?.value);
+    if (matchingDigest && (container.image.tag.semver
+        || !matchingDigest.tags.includes(container.image.tag.value))) {
+        matchingDigest = undefined;
+    }
 
     if (matchingDigest) {
         filteredTags = tags.filter((tag) => matchingDigest.tags.includes(tag));
@@ -100,7 +106,7 @@ function getTagCandidates(container, tags, logContainer, imageDigestMap = new Ma
     // non-numeric prefix (so a "v1.2.3" container is not offered a bare
     // "1.3.0"). Skipped when the user pinned an include regex, or when the
     // digest map already aliased the candidates (aliases of the same image
-    // legitimately differ in prefix, e.g. local "8" -> alias "8.0.0").
+    // legitimately differ in prefix, e.g. local "latest" -> alias "v1.2.3").
     if (noUserInclude && !matchingDigest) {
         const currentTag = container.image.tag.value;
         const prefixMatch = currentTag.match(/^(.*?)(\d+.*)$/);
@@ -801,6 +807,20 @@ async watchContainer(container, skipRegistryCheck = false) {
 
         // Get all available tags
         const tags = await registryProvider.getTags(container.image);
+
+        // Must precede getTagCandidates, whose alias lookup depends on it.
+        if (container.image.digest.watch && container.image.digest.repo) {
+            try {
+                const localDigest = await registryProvider.getImageManifestDigest(
+                    container.image,
+                    container.image.digest.repo,
+                );
+                // eslint-disable-next-line no-param-reassign
+                container.image.digest.value = localDigest.digest;
+            } catch (e) {
+                logContainer.warn(`Unable to resolve the running image digest, so digest changes cannot be detected (${e.message})`);
+            }
+        }
 
         // Populate imageDigestMap only when necessary
         let imageDigestMap = null;

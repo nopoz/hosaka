@@ -6,6 +6,7 @@ jest.mock('../../../event');
 jest.mock('../../../log');
 
 const storeContainer = require('../../../store/container');
+const { validate: validateContainer } = require('../../../model/container');
 const event = require('../../../event');
 
 const Docker = require('./Docker');
@@ -16,6 +17,13 @@ const Acr = require('../../../registries/providers/acr/Acr');
 
 const sampleSemver = require('../../samples/semver.json');
 const sampleCoercedSemver = require('../../samples/coercedSemver.json');
+
+const sampleMutable = {
+    image: {
+        tag: { value: 'latest', semver: false },
+        digest: { watch: true, value: 'xxx' },
+    },
+};
 
 let docker;
 const hub = new Hub();
@@ -200,12 +208,24 @@ const getTagCandidatesTestCases = [{
     candidates: ['7.8.9'],
 }, {
     // digest-alias preserved (regression guard): alias 'v8.0.0' survives even
-    // though prefix propagation would otherwise drop it (current tag '4.5.6'
+    // though prefix propagation would otherwise drop it (current tag 'latest'
     // has no prefix). digest match also skips the greater-semver step.
-    source: sampleSemver,
-    items: ['v8.0.0'],
-    imageDigestMap: new Map([['xxx', { tags: ['v8.0.0'] }]]),
+    source: sampleMutable,
+    items: ['latest', 'v8.0.0'],
+    imageDigestMap: new Map([['xxx', { tags: ['latest', 'v8.0.0'] }]]),
     candidates: ['v8.0.0'],
+}, {
+    // mutable tag moved off the running image: its old tags are not targets
+    source: sampleMutable,
+    items: ['latest', '8.0.0'],
+    imageDigestMap: new Map([['xxx', { tags: ['8.0.0'] }]]),
+    candidates: [],
+}, {
+    // semver tag matching its own digest is still offered newer tags
+    source: sampleSemver,
+    items: ['7.8.9', '4.5.6'],
+    imageDigestMap: new Map([['xxx', { tags: ['4.5.6'] }]]),
+    candidates: ['7.8.9', '4.5.6'],
 }];
 
 test.each(getTagCandidatesTestCases)(
@@ -1015,9 +1035,9 @@ function buildDigestWatchContainer(overrides = {}) {
     };
 }
 
-// Case A: include regex on a semver container. The alias branch stays dormant
-// (digest.value 'xxx' never matches a manifested digest), so result is driven
-// purely by the include regex + semver ordering.
+// Case A: include regex on a semver container. A semver tag never takes the
+// alias branch, so result is driven purely by the include regex + semver
+// ordering.
 test('findNewVersion (case A: include regex) resolves to highest matching tag', async () => {
     const { fn } = countingManifest({});
     hub.getImageManifestDigest = fn;
@@ -1046,7 +1066,7 @@ test('findNewVersion (case B: latest alias) resolves to the aliased version', as
     const container = buildDigestWatchContainer({
         image: {
             tag: { value: 'latest', semver: false },
-            digest: { watch: true, value: 'sha256:shared', repo: 'yyy' },
+            digest: { watch: true, repo: 'yyy' },
         },
     });
     await expect(docker.findNewVersion(container, docker.log)).resolves.toMatchObject({
@@ -1112,6 +1132,115 @@ test('findNewVersion (exclude only) skips excluded tags but keeps current', asyn
     expect(counter.tags).not.toContain('8.1.0-rc2');
     expect(counter.tags).toContain('8.0.0');
     expect(new Set(counter.tags)).toEqual(new Set(['8.2.0', '8.1.0', '8.0.0']));
+});
+
+function digestWatchManifest(digestByTag, runningDigest) {
+    return async (image, repoDigest) => {
+        if (repoDigest) {
+            if (runningDigest instanceof Error) {
+                throw runningDigest;
+            }
+            return { digest: runningDigest, version: 2 };
+        }
+        return { digest: digestByTag[image.tag.value], version: 2 };
+    };
+}
+
+const digestWatchTestCases = [{
+    name: 'mutable tag, up to date, resolves to its version alias',
+    tag: { value: 'latest', semver: false },
+    digestByTag: { latest: 'sha256:new', '1.2.3': 'sha256:new', '1.2.2': 'sha256:old' },
+    running: 'sha256:new',
+    result: { tag: '1.2.3', digest: 'sha256:new' },
+    updateAvailable: false,
+    kind: 'unknown',
+}, {
+    name: 'mutable tag has moved, old image untagged',
+    tag: { value: 'latest', semver: false },
+    digestByTag: { latest: 'sha256:new', '1.2.3': 'sha256:new' },
+    running: 'sha256:old',
+    result: { tag: 'latest', digest: 'sha256:new' },
+    updateAvailable: true,
+    kind: 'digest',
+}, {
+    name: 'mutable tag has moved, old image still carries a version tag',
+    tag: { value: 'latest', semver: false },
+    digestByTag: { latest: 'sha256:new', '1.2.3': 'sha256:new', '1.2.2': 'sha256:old' },
+    running: 'sha256:old',
+    result: { tag: 'latest', digest: 'sha256:new' },
+    updateAvailable: true,
+    kind: 'digest',
+}, {
+    name: 'mutable tag pinned by include regex has moved',
+    tag: { value: 'latest', semver: false },
+    includeTags: '^latest$',
+    digestByTag: { latest: 'sha256:new', '1.2.3': 'sha256:new' },
+    running: 'sha256:old',
+    result: { tag: 'latest', digest: 'sha256:new' },
+    updateAvailable: true,
+    kind: 'digest',
+}, {
+    name: 'semver tag is still offered a newer tag',
+    tag: { value: '8.0.0', semver: true },
+    digestByTag: { '8.1.0': 'sha256:new', '8.0.0': 'sha256:old' },
+    running: 'sha256:old',
+    result: { tag: '8.1.0', digest: 'sha256:new' },
+    updateAvailable: true,
+    kind: 'tag',
+}, {
+    name: 'newest semver tag was rebuilt',
+    tag: { value: '8.0.0', semver: true },
+    digestByTag: { '8.0.0': 'sha256:new', '7.9.0': 'sha256:older' },
+    running: 'sha256:old',
+    result: { tag: '8.0.0', digest: 'sha256:new' },
+    updateAvailable: true,
+    kind: 'digest',
+}, {
+    name: 'newest semver tag is unchanged',
+    tag: { value: '8.0.0', semver: true },
+    digestByTag: { '8.0.0': 'sha256:old', '7.9.0': 'sha256:older' },
+    running: 'sha256:old',
+    result: { tag: '8.0.0', digest: 'sha256:old' },
+    updateAvailable: false,
+    kind: 'unknown',
+}];
+
+test.each(digestWatchTestCases)(
+    'findNewVersion with digest watch: $name',
+    async (item) => {
+        hub.getImageManifestDigest = digestWatchManifest(item.digestByTag, item.running);
+        hub.getTags = () => Object.keys(item.digestByTag);
+        const container = buildDigestWatchContainer({
+            includeTags: item.includeTags,
+            image: { tag: item.tag, digest: { watch: true, repo: 'sha256:repo' } },
+        });
+
+        const result = await docker.findNewVersion(container, docker.log);
+
+        expect(result).toMatchObject(item.result);
+        expect(container.image.digest.value).toBe(item.running);
+        const validated = validateContainer({ ...container, result });
+        expect(validated.updateAvailable).toBe(item.updateAvailable);
+        expect(validated.updateKind.kind).toBe(item.kind);
+    },
+);
+
+test('findNewVersion keeps watching when the running image digest cannot be resolved', async () => {
+    hub.getImageManifestDigest = digestWatchManifest(
+        { latest: 'sha256:new' },
+        new Error('manifest unknown'),
+    );
+    hub.getTags = () => (['latest']);
+    const container = buildDigestWatchContainer({
+        image: { tag: { value: 'latest', semver: false }, digest: { watch: true, repo: 'sha256:repo' } },
+    });
+
+    await expect(docker.findNewVersion(container, docker.log)).resolves.toMatchObject({
+        tag: 'latest',
+        digest: 'sha256:new',
+    });
+    expect(container.image.digest.value).toBeUndefined();
+    expect(docker.log.warn).toHaveBeenCalledWith(expect.stringContaining('manifest unknown'));
 });
 
 function dockerError(message, statusCode) {
