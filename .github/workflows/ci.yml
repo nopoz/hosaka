@@ -198,6 +198,7 @@ jobs:
           # (base images), ghcr + pkg-containers (Trivy DB), Alpine apk mirror,
           # Trivy version check + binary download. get.trivy.dev is reached only
           # on a cold Actions cache, so dropping it breaks the scan weeks later.
+          # Docker Hub serves blobs from its S3 bucket, not the CDN, to runners in AWS.
           allowed-endpoints: >
             api.github.com:443
             github.com:443
@@ -209,6 +210,7 @@ jobs:
             registry-1.docker.io:443
             auth.docker.io:443
             production.cloudfront.docker.com:443
+            docker-images-prod.s3.dualstack.us-east-1.amazonaws.com:443
             ghcr.io:443
             pkg-containers.githubusercontent.com:443
             check.trivy.dev:443
