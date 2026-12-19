@@ -1146,6 +1146,29 @@ function digestWatchManifest(digestByTag, runningDigest) {
     };
 }
 
+test('findNewVersion does not manifest signature or attestation tags', async () => {
+    const manifested = [];
+    hub.getImageManifestDigest = async (image, repoDigest) => {
+        if (!repoDigest) {
+            manifested.push(image.tag.value);
+        }
+        if (image.tag.value.startsWith('sha256-') || image.tag.value.endsWith('.sig')) {
+            throw new Error('Unexpected error; no manifest found');
+        }
+        return { digest: 'sha256:same', version: 2 };
+    };
+    hub.getTags = () => (['latest', '1.2.3', '1.2.3.sig', 'sha256-abc']);
+    const container = buildDigestWatchContainer({
+        image: { tag: { value: 'latest', semver: false }, digest: { watch: true, repo: 'sha256:repo' } },
+    });
+
+    await expect(docker.findNewVersion(container, docker.log)).resolves.toMatchObject({
+        tag: '1.2.3',
+    });
+    expect(manifested).not.toContain('1.2.3.sig');
+    expect(manifested).not.toContain('sha256-abc');
+});
+
 const digestWatchTestCases = [{
     name: 'mutable tag, up to date, resolves to its version alias',
     tag: { value: 'latest', semver: false },
