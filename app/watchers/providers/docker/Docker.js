@@ -842,6 +842,12 @@ async watchContainer(container, skipRegistryCheck = false) {
                 const excludeTagsRegex = new RegExp(container.excludeTags);
                 tagsToManifest = tagsToManifest.filter((tag) => !excludeTagsRegex.test(tag));
             }
+            // Same drops as getTagCandidates. Signature and attestation tags
+            // hold no image for the platform, so resolving one throws.
+            tagsToManifest = tagsToManifest.filter((tag) => !tag.endsWith('.sig'));
+            if (!container.includeTags) {
+                tagsToManifest = tagsToManifest.filter((tag) => !tag.startsWith('sha'));
+            }
             const manifestTags = new Set([...tagsToManifest, container.image.tag.value]);
 
             for (const tag of manifestTags) {
