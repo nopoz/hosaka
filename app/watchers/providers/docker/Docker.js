@@ -271,6 +271,61 @@ function getRepoDigest(containerImage) {
     return digestSplit[1];
 }
 
+// True Docker Hub aliases only; custom endpoints must match their exact authority.
+function manifestRepository({ domain, path }, isHub) {
+    if (!path) return undefined;
+    const host = domain?.toLowerCase();
+    if (isHub && (!host || ['docker.io', 'index.docker.io', 'registry-1.docker.io'].includes(host))) {
+        return `docker.io/${path.includes('/') ? path : `library/${path}`}`;
+    }
+    return host ? `${host}/${path}` : undefined;
+}
+
+async function unchangedByHead(dockerApi, image, runtime, provider, logger) {
+    const configuredReference = runtime?.Config?.Image;
+    if (!image.digest?.watch || image.tag.semver || !image.digest.repo
+        || !/^sha256:[a-f0-9]{64}$/.test(image.id) || !configuredReference
+        || /^sha256:[a-f0-9]{64}$/.test(configuredReference)
+        || typeof provider.getImageManifestHeadDigest !== 'function') return false;
+
+    try {
+        const endpoint = new URL(image.registry.url);
+        if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.pathname !== '/v2'
+            || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+            return false;
+        }
+        const isHub = image.registry.name === 'hub' && endpoint.origin === 'https://registry-1.docker.io';
+        const expected = manifestRepository({ domain: endpoint.host, path: image.name }, isHub);
+        const configured = parse(configuredReference);
+        if (!expected || configuredReference.includes('@')
+            || (configured.tag || 'latest') !== image.tag.value
+            || manifestRepository(configured, isHub) !== expected) return false;
+
+        // The stored digest may come from a mutable-tag lookup or another repo.
+        // Inspect the immutable image ID reported by the running container.
+        const runningImage = await dockerApi.getImage(image.id).inspect();
+        if (runningImage.Id !== image.id || !Array.isArray(runningImage.RepoDigests)) return false;
+        const digests = new Set(runningImage.RepoDigests.flatMap((entry) => {
+            if (typeof entry !== 'string') return [];
+            const [repository, digest, extra] = entry.split('@');
+            const parsed = parse(repository);
+            if (manifestRepository(parsed, isHub) !== expected) return [];
+            // Count unsupported or malformed references before checking SHA-256.
+            return [parsed.tag || extra !== undefined ? undefined : digest];
+        }));
+        if (digests.size !== 1) return false;
+        const [repoDigest] = digests;
+        if (!/^sha256:[a-f0-9]{64}$/.test(repoDigest)) return false;
+        // An image ID identifies the config. If its associated repository
+        // manifest changed since inventory, use the existing comparison.
+        if (repoDigest !== image.digest.repo) return false;
+        return await provider.getImageManifestHeadDigest(image) === repoDigest;
+    } catch (error) {
+        logger.debug(`HEAD fast path unavailable (${error?.message}); using usual comparison`);
+        return false;
+    }
+}
+
 /**
  * Return true if container must be watched.
  * @param hosakaWatchLabelValue the value of the hosaka.watch label
@@ -646,9 +701,13 @@ async watchContainer(container, skipRegistryCheck = false) {
         containerWithResult.image.id = dockerContainer.Image;
 
         // Process version checking logic
-        if (!skipRegistryCheck) {
-            containerWithResult.result = await this.findNewVersion(containerWithResult, logContainer);
-        }
+            if (!skipRegistryCheck) {
+                containerWithResult.result = await this.findNewVersion(
+                    containerWithResult,
+                    logContainer,
+                    dockerContainer,
+                );
+            }
 
         // Always update store with current running container state
         const containerReport = this.mapContainerToContainerReport(containerWithResult);
@@ -796,12 +855,17 @@ async watchContainer(container, skipRegistryCheck = false) {
      */
 
     /* eslint-disable-next-line */
-    async findNewVersion(container, logContainer) {
+    async findNewVersion(container, logContainer, runtime) {
         const registryProvider = getRegistry(container.image.registry.name);
         const result = { tag: container.image.tag.value };
 
         if (!registryProvider) {
             logContainer.error(`Unsupported registry (${container.image.registry.name})`);
+            return result;
+        }
+
+        const { image } = container;
+        if (await unchangedByHead(this.dockerApi, image, runtime, registryProvider, logContainer)) {
             return result;
         }
 

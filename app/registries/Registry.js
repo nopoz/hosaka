@@ -3,6 +3,13 @@ const log = require('../log');
 const Component = require('../registry/Component');
 const { getSummaryTags } = require('../prometheus/registry');
 
+const manifestMediaTypes = [
+    'application/vnd.docker.distribution.manifest.list.v2+json',
+    'application/vnd.oci.image.index.v1+json',
+    'application/vnd.docker.distribution.manifest.v2+json',
+    'application/vnd.oci.image.manifest.v1+json',
+];
+
 /**
  * Docker Registry Abstract class.
  */
@@ -113,6 +120,29 @@ class Registry extends Component {
             url: `${image.registry.url}/${image.name}/tags/list?n=${itemsPerPage}${last}`,
             resolveWithFullResponse: true,
         });
+    }
+
+    /**
+     * Read the digest of the configured tag without fetching its manifest.
+     */
+    async getImageManifestHeadDigest(image) {
+        const response = await this.callRegistry({
+            image,
+            method: 'head',
+            url: `${image.registry.url}/${image.name}/manifests/${image.tag.value}`,
+            headers: { Accept: manifestMediaTypes.join(', ') },
+            resolveWithFullResponse: true,
+        });
+        if (response?.statusCode !== 200) return undefined;
+        const type = response.headers?.['content-type'];
+        if (type !== undefined
+            && (typeof type !== 'string'
+                || !manifestMediaTypes.includes(type.split(';')[0].trim().toLowerCase()))) {
+            return undefined;
+        }
+        const digest = response.headers?.['docker-content-digest'];
+        return typeof digest === 'string' && /^sha256:[a-f0-9]{64}$/.test(digest)
+            ? digest : undefined;
     }
 
     /**

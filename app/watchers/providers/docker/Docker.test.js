@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const { ValidationError } = require('joi');
 const log = require('../../../log');
 const prometheusWatcher = require('../../../prometheus/watcher');
@@ -1264,6 +1265,232 @@ test('findNewVersion keeps watching when the running image digest cannot be reso
     });
     expect(container.image.digest.value).toBeUndefined();
     expect(docker.log.warn).toHaveBeenCalledWith(expect.stringContaining('manifest unknown'));
+});
+
+describe('watchContainer manifest HEAD fast path', () => {
+    const runningId = `sha256:${'1'.repeat(64)}`;
+    const other = `sha256:${'b'.repeat(64)}`;
+    const repo = 'docker.io/organization/image';
+    const endpoint = 'https://registry-1.docker.io/v2';
+    const manifestType = 'application/vnd.oci.image.manifest.v1+json';
+    const indexType = 'application/vnd.oci.image.index.v1+json';
+    const manifestFixture = {
+        schemaVersion: 2,
+        mediaType: manifestType,
+        config: {
+            mediaType: 'application/vnd.oci.image.config.v1+json',
+            digest: runningId,
+            size: 2,
+        },
+        layers: [],
+    };
+    const digestOf = (algorithm, value) => (
+        `${algorithm}:${createHash(algorithm).update(JSON.stringify(value)).digest('hex')}`
+    );
+    const local = digestOf('sha256', manifestFixture);
+    const sameBytes = digestOf('sha512', manifestFixture);
+    const otherBytes = digestOf('sha512', {
+        ...manifestFixture,
+        annotations: { 'org.opencontainers.image.title': 'another manifest, same config' },
+    });
+    const headResponse = (digest = local, type = manifestType) => ({
+        statusCode: 200,
+        headers: { 'docker-content-digest': digest, 'content-type': type },
+    });
+
+    afterEach(() => {
+        jest.restoreAllMocks();
+    });
+
+    function fixture({
+        repoDigests = [`${repo}@${local}`],
+        configuredReference = 'organization/image:latest',
+        inspectId = runningId,
+        inspectError,
+        response = headResponse(),
+        headError,
+        storedRepo = local,
+        isSemver = false,
+        watch = true,
+        registryUrl = endpoint,
+    } = {}) {
+        const tag = isSemver ? '1.2.3' : 'latest';
+        const container = buildDigestWatchContainer({
+            includeTags: '^1\\.',
+            excludeTags: 'skip',
+            image: {
+                registry: { name: 'hub', url: registryUrl },
+                tag: { value: tag, semver: isSemver },
+                digest: { watch, ...(storedRepo ? { repo: storedRepo } : {}) },
+            },
+        });
+        const inspect = jest.fn().mockImplementation(async () => {
+            if (inspectError) throw inspectError;
+            return { Id: inspectId, RepoDigests: repoDigests };
+        });
+        docker.dockerApi = {
+            getContainer: () => ({
+                inspect: async () => ({
+                    State: { Status: 'running' },
+                    Image: runningId,
+                    Config: { Image: configuredReference },
+                }),
+            }),
+            getImage: jest.fn(() => ({ inspect })),
+        };
+        jest.spyOn(docker, 'mapContainerToContainerReport')
+            .mockImplementation((value) => ({ container: validateContainer(value) }));
+        const head = jest.spyOn(hub, 'callRegistry').mockImplementation(async () => {
+            if (headError) throw headError;
+            return response;
+        });
+        const list = jest.spyOn(hub, 'getTags')
+            .mockResolvedValue(['latest', '1.2.3', '1.3.0', '1.4.0-skip', '2.0.0']);
+        const manifest = jest.spyOn(hub, 'getImageManifestDigest').mockImplementation(
+            digestWatchManifest({
+                latest: other,
+                '1.2.3': local,
+                '1.3.0': other,
+            }, local),
+        );
+        return {
+            container, head, list, manifest, inspect,
+        };
+    }
+
+    test.each([manifestType, indexType])(
+        'keeps the configured tag on a matching %s HEAD and makes no registry GETs',
+        async (type) => {
+            const {
+                container, head, list, manifest,
+            } = fixture({
+                // The first digest belongs to a different repository.
+                repoDigests: [`ghcr.io/foreign/image@${other}`, `index.docker.io/organization/image@${local}`],
+                response: headResponse(local, type),
+            });
+
+            const report = await docker.watchContainer(container);
+
+            expect(docker.dockerApi.getImage).toHaveBeenCalledWith(runningId);
+            expect(report.container.result).toEqual({ tag: 'latest' });
+            expect(report.container.updateAvailable).toBe(false);
+            expect(head).toHaveBeenCalledTimes(1);
+            expect(head).toHaveBeenCalledWith(expect.objectContaining({
+                method: 'head',
+                url: `${endpoint}/organization/image/manifests/latest`,
+                resolveWithFullResponse: true,
+                headers: { Accept: expect.stringContaining(type) },
+            }));
+            expect(list).not.toHaveBeenCalled();
+            expect(manifest).not.toHaveBeenCalled();
+        },
+    );
+
+    test('preserves Docker Hub official-image aliases without comparing unrelated registries', async () => {
+        const { container, head } = fixture({
+            repoDigests: [`nginx@${local}`],
+            configuredReference: 'index.docker.io/nginx',
+        });
+        container.image.name = 'library/nginx';
+        const report = await docker.watchContainer(container);
+
+        expect(report.container.result).toEqual({ tag: 'latest' });
+        expect(head).toHaveBeenCalledWith(expect.objectContaining({
+            url: `${endpoint}/library/nginx/manifests/latest`,
+        }));
+    });
+
+    test('supports a v2 HEAD response without an optional media-type header', async () => {
+        const { container, list } = fixture({
+            response: { statusCode: 200, headers: { 'docker-content-digest': local } },
+        });
+        const report = await docker.watchContainer(container);
+        expect(report.container.updateAvailable).toBe(false);
+        expect(list).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        ['a duplicate SHA-256 entry', `${repo}@${local}`],
+        ['a foreign SHA-512 entry', `docker.io/other/image@${otherBytes}`],
+    ])('still skips GETs with %s', async (_, extraDigest) => {
+        const {
+            container, head, list, manifest,
+        } = fixture({ repoDigests: [extraDigest, `${repo}@${local}`] });
+
+        const report = await docker.watchContainer(container);
+
+        expect(report.container.result).toEqual({ tag: 'latest' });
+        expect(report.container.updateAvailable).toBe(false);
+        expect(head).toHaveBeenCalledTimes(1);
+        expect(list).not.toHaveBeenCalled();
+        expect(manifest).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        ['different HEAD digest', { response: headResponse(other) }, 1],
+        ['stale cached RepoDigest', { response: headResponse(other), storedRepo: other }, 0],
+        ['same image config ID now has a different repo manifest', { response: headResponse(other), repoDigests: [`${repo}@${other}`] }, 0],
+        ['missing digest header', { response: { statusCode: 200, headers: {} } }, 1],
+        ['invalid digest header', { response: headResponse('sha256:abc') }, 1],
+        ['trailing newline in digest header', { response: headResponse(`${local}\n`) }, 1],
+        ['duplicated digest header', { response: headResponse(`${local}, ${local}`) }, 1],
+        ['non-manifest content type', { response: headResponse(local, 'text/html') }, 1],
+        ['non-200 success status', { response: { ...headResponse(), statusCode: 204 } }, 1],
+        ['failed HEAD', { headError: new Error('fixture: timeout') }, 1],
+        ['unsupported HEAD', { headError: Object.assign(new Error('fixture: 405'), { statusCode: 405 }) }, 1],
+        ['missing recorded RepoDigest', { storedRepo: '' }, 0],
+        ['no RepoDigests on running image', { repoDigests: [] }, 0],
+        ['invalid running RepoDigest', { repoDigests: [`${repo}@invalid`] }, 0],
+        ['only a foreign registry digest', { repoDigests: [`ghcr.io/organization/image@${local}`] }, 0],
+        ['only a foreign repository digest', { repoDigests: [`docker.io/other/image@${local}`] }, 0],
+        ['repository component that includes a tag', { repoDigests: [`${repo}:latest@${local}`] }, 0],
+        ['ambiguous RepoDigests', { repoDigests: [`${repo}@${local}`, `${repo}@${other}`] }, 0],
+        ['mixed SHA-256 and SHA-512 of identical manifest bytes', {
+            repoDigests: [`${repo}@${local}`, `index.docker.io/organization/image@${sameBytes}`],
+        }, 0],
+        ['mixed SHA-256 and SHA-512 of different manifests sharing one config', {
+            repoDigests: [`${repo}@${otherBytes}`, `${repo}@${local}`],
+        }, 0],
+        ['a malformed and a valid digest for the same repository', {
+            repoDigests: [`${repo}@invalid`, `${repo}@${local}`],
+        }, 0],
+        ['wrong inspected image ID', { inspectId: other }, 0],
+        ['local inspect failed', { inspectError: new Error('fixture: inspect unavailable') }, 0],
+        ['different configured repo', { configuredReference: 'docker.io/foreign/image:latest' }, 0],
+        ['a digest-pinned configured ref', { configuredReference: `${repo}:latest@${local}` }, 0],
+        ['different configured tag', { configuredReference: `${repo}:other` }, 0],
+        ['endpoint with a proxy path prefix', { registryUrl: 'https://registry-1.docker.io/mirror/v2' }, 0],
+        ['SemVer according to Hosaka', { isSemver: true, configuredReference: `${repo}:1.2.3` }, 0],
+        ['Digest-Watching disabled', { watch: false }, 0],
+    ])('preserves the full legacy trace for %s', async (_, options, headCalls) => {
+        const {
+            container, list, manifest, head,
+        } = fixture(options);
+        const legacy = structuredClone(container);
+        legacy.image.id = runningId;
+        const expected = await docker.findNewVersion(legacy, docker.log);
+        const expectedList = structuredClone(list.mock.calls);
+        const expectedManifests = structuredClone(manifest.mock.calls);
+        list.mockClear();
+        manifest.mockClear();
+
+        const result = await docker.watchContainer(container);
+        const expectedValidated = validateContainer({ ...legacy, result: expected });
+
+        expect(result.container.result).toEqual(expected);
+        expect(result.container.updateAvailable).toBe(expectedValidated.updateAvailable);
+        expect(result.container.updateKind).toEqual(expectedValidated.updateKind);
+        expect(list.mock.calls).toEqual(expectedList);
+        expect(manifest.mock.calls).toEqual(expectedManifests);
+        expect(head).toHaveBeenCalledTimes(headCalls);
+    });
+
+    test.each([{ isSemver: true }, { watch: false }])('does not inspect a local RepoDigest for an ineligible watch: %j', async (options) => {
+        const { container, inspect, head } = fixture(options);
+        await docker.watchContainer(container);
+        expect(inspect).not.toHaveBeenCalled();
+        expect(head).not.toHaveBeenCalled();
+    });
 });
 
 function dockerError(message, statusCode) {
